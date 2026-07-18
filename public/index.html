@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Discord Live Viewer</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Server (guild) list -->
+    <aside id="guild-bar" aria-label="Servers"></aside>
+
+    <!-- Channel list -->
+    <aside id="channel-panel">
+      <header id="guild-name">Select a server</header>
+      <nav id="channel-list" aria-label="Channels"></nav>
+      <footer id="bot-status">
+        <span class="dot offline" id="status-dot"></span>
+        <span id="status-text">Connecting…</span>
+        <form method="POST" action="/logout" id="logout-form">
+          <button type="submit" title="Log out">⎋</button>
+        </form>
+      </footer>
+    </aside>
+
+    <!-- Chat area -->
+    <main id="chat-area">
+      <header id="chat-header">
+        <span id="chat-channel-name">Pick a channel to watch live</span>
+        <span id="chat-topic"></span>
+        <span id="live-badge" class="hidden">● LIVE</span>
+      </header>
+      <div id="messages" aria-live="polite"></div>
+      <div id="typing-bar"></div>
+      <div id="composer" class="hidden">
+        <div id="reply-bar" class="hidden">
+          <span>Replying to <strong id="reply-author"></strong></span>
+          <button id="reply-cancel" title="Cancel reply">✕</button>
+        </div>
+        <div id="composer-row">
+          <textarea id="composer-input" rows="1" maxlength="2000" placeholder="Message as the bot…"></textarea>
+          <button id="composer-send" title="Send">➤</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- Members sidebar -->
+    <aside id="member-panel" aria-label="Members">
+      <div id="member-list"></div>
+    </aside>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

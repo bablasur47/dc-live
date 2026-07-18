@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Login — Discord Live Viewer</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: 'gg sans', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      background: #1e1f22;
+      color: #dcddde;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .card {
+      background: #313338;
+      border-radius: 8px;
+      padding: 32px;
+      width: 100%;
+      max-width: 400px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+    }
+    h1 { font-size: 22px; text-align: center; margin-bottom: 6px; color: #f2f3f5; }
+    .sub { text-align: center; color: #949ba4; font-size: 14px; margin-bottom: 24px; }
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: #b5bac1;
+      margin: 16px 0 6px;
+      letter-spacing: 0.3px;
+    }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 4px;
+      border: none;
+      background: #1e1f22;
+      color: #dcddde;
+      font-size: 15px;
+      outline: none;
+    }
+    input:focus { outline: 2px solid #5865f2; }
+    button {
+      width: 100%;
+      margin-top: 24px;
+      padding: 11px;
+      border: none;
+      border-radius: 4px;
+      background: #5865f2;
+      color: #fff;
+      font-size: 16px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #4752c4; }
+    .error {
+      background: rgba(242,63,67,0.15);
+      border: 1px solid #f23f43;
+      color: #fca9aa;
+      border-radius: 4px;
+      padding: 10px 12px;
+      font-size: 14px;
+      margin-bottom: 8px;
+      display: none;
+    }
+    .error.show { display: block; }
+  </style>
+</head>
+<body>
+  <form class="card" method="POST" action="/login">
+    <h1>Discord Live Viewer</h1>
+    <p class="sub">Sign in to watch live channels</p>
+    <div class="error" id="err-bad">Wrong username or password.</div>
+    <div class="error" id="err-locked">Too many attempts — try again in 5 minutes.</div>
+    <label for="username">Username</label>
+    <input id="username" name="username" autocomplete="username" required autofocus />
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required />
+    <button type="submit">Log In</button>
+  </form>
+  <script>
+    const err = new URLSearchParams(location.search).get('error');
+    if (err === 'locked') document.getElementById('err-locked').classList.add('show');
+    else if (err) document.getElementById('err-bad').classList.add('show');
+  </script>
+</body>
+</html>
