@@ -16,6 +16,7 @@ const GUILD_FILTER = (process.env.GUILD_ID || '').trim();
 const SITE_USER = process.env.SITE_USER || '';
 const SITE_PASS = process.env.SITE_PASS || '';
 const DM_STORE = path.join(__dirname, 'dm-users.json');
+const TOKENS_STORE = path.join(__dirname, 'tokens.json');
 
 // ---------- Express + Socket.IO ----------
 const app = express();
@@ -37,6 +38,7 @@ const sessionMiddleware = session({
 
 app.use(sessionMiddleware);
 app.use(express.urlencoded({ extended: false }));
+app.use(express.json());
 
 // timing-safe credential comparison
 function safeEqual(a, b) {
@@ -85,6 +87,7 @@ app.post('/logout', (req, res) => {
 // everything below requires login
 app.use((req, res, next) => {
   if (req.session.authed) return next();
+  if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Unauthorized' });
   res.redirect('/login');
 });
 
@@ -97,21 +100,209 @@ io.use((socket, next) => {
   next(new Error('unauthorized'));
 });
 
-// ---------- Discord bot ----------
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent,
-    GatewayIntentBits.GuildPresences,
-    GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.DirectMessages,
-    GatewayIntentBits.DirectMessageTyping,
-  ],
-  partials: [Partials.Message, Partials.Channel],
+// ---------- Token Storage ----------
+function loadTokensStore() {
+  try {
+    return JSON.parse(fs.readFileSync(TOKENS_STORE, 'utf8'));
+  } catch {
+    return { activeId: null, tokens: [] };
+  }
+}
+
+function saveTokensStore(store) {
+  fs.writeFileSync(TOKENS_STORE, JSON.stringify(store, null, 2));
+}
+
+function maskToken(token) {
+  if (!token || token.length < 8) return '****';
+  return token.slice(0, 6) + '…' + token.slice(-4);
+}
+
+// On first run: if DISCORD_TOKEN env var is set and no tokens saved, bootstrap it
+function bootstrapEnvToken() {
+  const store = loadTokensStore();
+  const envToken = process.env.DISCORD_TOKEN;
+  if (
+    envToken &&
+    envToken !== 'your_bot_token_here' &&
+    store.tokens.length === 0
+  ) {
+    const id = crypto.randomUUID();
+    store.tokens.push({ id, name: 'Default', token: envToken, createdAt: Date.now() });
+    store.activeId = id;
+    saveTokensStore(store);
+  }
+  return store;
+}
+
+// ---------- Token API ----------
+app.get('/api/tokens', (req, res) => {
+  const store = loadTokensStore();
+  res.json({
+    tokens: store.tokens.map((t) => ({
+      id: t.id,
+      name: t.name,
+      maskedToken: maskToken(t.token),
+      active: t.id === store.activeId,
+    })),
+  });
 });
 
+app.post('/api/tokens', (req, res) => {
+  const { name, token } = req.body;
+  if (!name?.trim() || !token?.trim()) {
+    return res.status(400).json({ error: 'Name and token are required' });
+  }
+  const store = loadTokensStore();
+  const id = crypto.randomUUID();
+  store.tokens.push({ id, name: name.trim(), token: token.trim(), createdAt: Date.now() });
+  if (!store.activeId) store.activeId = id;
+  saveTokensStore(store);
+  res.json({
+    tokens: store.tokens.map((t) => ({
+      id: t.id,
+      name: t.name,
+      maskedToken: maskToken(t.token),
+      active: t.id === store.activeId,
+    })),
+  });
+});
+
+app.delete('/api/tokens/:id', (req, res) => {
+  const store = loadTokensStore();
+  const idx = store.tokens.findIndex((t) => t.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Token not found' });
+  store.tokens.splice(idx, 1);
+  if (store.activeId === req.params.id) {
+    store.activeId = store.tokens[0]?.id || null;
+  }
+  saveTokensStore(store);
+  res.json({ ok: true });
+});
+
+app.post('/api/tokens/:id/activate', async (req, res) => {
+  const store = loadTokensStore();
+  const entry = store.tokens.find((t) => t.id === req.params.id);
+  if (!entry) return res.status(404).json({ error: 'Token not found' });
+  store.activeId = entry.id;
+  saveTokensStore(store);
+  res.json({ ok: true });
+  // reconnect in background
+  try {
+    await startBot(entry.token);
+  } catch (err) {
+    console.error('Token switch failed:', err.message);
+    io.emit('bot:error', { message: err.message });
+  }
+});
+
+// ---------- Discord bot (hot-swappable) ----------
+let discordClient = null;
 let botReady = false;
+
+function attachBotEvents(client) {
+  client.once('clientReady', () => {
+    botReady = true;
+    console.log(`✅ Bot logged in as ${client.user.tag}`);
+    console.log(`   Serving ${getGuilds().length} server(s)`);
+    io.emit('bot:ready', { tag: client.user.tag, guilds: getGuilds(), dms: getDMChannels() });
+    restoreDMChannels();
+  });
+
+  client.on('messageCreate', async (msg) => {
+    if (client !== discordClient) return;
+    if (msg.partial) { try { msg = await msg.fetch(); } catch { return; } }
+    if (!isViewableChannel(msg.channel)) return;
+    io.to(`channel:${msg.channelId}`).emit('message:new', serializeMessage(msg));
+    io.emit('channel:activity', { guildId: msg.guildId, channelId: msg.channelId });
+    if (!msg.guildId) {
+      const partnerId = msg.author.id === client.user.id ? msg.channel.recipientId : msg.author.id;
+      rememberDMUser(partnerId);
+      io.emit('dms:refresh', getDMChannels());
+    }
+  });
+
+  client.on('messageUpdate', async (_old, msg) => {
+    if (client !== discordClient) return;
+    try {
+      if (msg.partial) msg = await msg.fetch();
+      if (!isViewableChannel(msg.channel)) return;
+      io.to(`channel:${msg.channelId}`).emit('message:update', serializeMessage(msg));
+    } catch { /* deleted before fetch */ }
+  });
+
+  client.on('messageDelete', (msg) => {
+    if (client !== discordClient) return;
+    if (!isViewableChannel(msg.channel)) return;
+    io.to(`channel:${msg.channelId}`).emit('message:delete', { id: msg.id, channelId: msg.channelId });
+  });
+
+  client.on('typingStart', (typing) => {
+    if (client !== discordClient) return;
+    if (!isViewableChannel(typing.channel)) return;
+    io.to(`channel:${typing.channel.id}`).emit('typing', {
+      channelId: typing.channel.id,
+      user: typing.member?.displayName || typing.user.username,
+    });
+  });
+
+  client.on('channelCreate', (ch) => {
+    if (client !== discordClient) return;
+    if (!ch.guildId || !allowedGuild(ch.guildId)) return;
+    io.emit('channels:refresh', { guildId: ch.guildId, channels: getChannels(ch.guildId) });
+  });
+
+  client.on('channelDelete', (ch) => {
+    if (client !== discordClient) return;
+    if (!ch.guildId || !allowedGuild(ch.guildId)) return;
+    io.emit('channels:refresh', { guildId: ch.guildId, channels: getChannels(ch.guildId) });
+  });
+
+  client.on('channelUpdate', (_old, ch) => {
+    if (client !== discordClient) return;
+    if (!ch.guildId || !allowedGuild(ch.guildId)) return;
+    io.emit('channels:refresh', { guildId: ch.guildId, channels: getChannels(ch.guildId) });
+  });
+
+  client.on('guildCreate', () => { if (client === discordClient) io.emit('guilds:refresh', getGuilds()); });
+  client.on('guildDelete', () => { if (client === discordClient) io.emit('guilds:refresh', getGuilds()); });
+
+  client.on('presenceUpdate', (_old, presence) => {
+    if (client !== discordClient) return;
+    if (presence.guild) scheduleMemberRefresh(presence.guild.id);
+  });
+  client.on('guildMemberAdd', (m) => { if (client === discordClient) scheduleMemberRefresh(m.guild.id); });
+  client.on('guildMemberRemove', (m) => { if (client === discordClient) scheduleMemberRefresh(m.guild.id); });
+  client.on('guildMemberUpdate', (_old, m) => { if (client === discordClient) scheduleMemberRefresh(m.guild.id); });
+}
+
+async function startBot(token) {
+  // tear down old client
+  if (discordClient) {
+    botReady = false;
+    try { discordClient.removeAllListeners(); discordClient.destroy(); } catch {}
+    discordClient = null;
+  }
+
+  io.emit('bot:connecting');
+
+  const client = new Client({
+    intents: [
+      GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.MessageContent,
+      GatewayIntentBits.GuildPresences,
+      GatewayIntentBits.GuildMembers,
+      GatewayIntentBits.DirectMessages,
+      GatewayIntentBits.DirectMessageTyping,
+    ],
+    partials: [Partials.Message, Partials.Channel],
+  });
+
+  discordClient = client;
+  attachBotEvents(client);
+  await client.login(token);
+}
 
 // ---------- Serializers ----------
 function serializeGuild(guild) {
@@ -137,7 +328,6 @@ function serializeChannel(ch) {
       position: 0,
       parentId: null,
       topic: null,
-      // derive last-activity from the snowflake of the last message
       lastMessageAt: ch.lastMessageId ? Number(BigInt(ch.lastMessageId) >> 22n) + 1420070400000 : 0,
     };
   }
@@ -193,13 +383,11 @@ function allowedGuild(guildId) {
   return !GUILD_FILTER || guildId === GUILD_FILTER;
 }
 
-// channel is public = visible to @everyone (never expose private channels)
 function isPublicChannel(ch) {
   if (!ch?.guild) return false;
   return !!ch.permissionsFor(ch.guild.roles.everyone)?.has('ViewChannel');
 }
 
-// a channel the viewer may see: public guild channel OR a DM
 function isViewableChannel(ch) {
   if (!ch) return false;
   if (ch.type === ChannelType.DM) return true;
@@ -207,17 +395,15 @@ function isViewableChannel(ch) {
 }
 
 // ---------- DM persistence ----------
-// remember every user the bot has DMed so conversations survive restarts
 let knownDMUsers = new Set();
 try {
   knownDMUsers = new Set(JSON.parse(fs.readFileSync(DM_STORE, 'utf8')));
-} catch { /* first run — no store yet */ }
+} catch { /* first run */ }
 
 let dmSaveTimer = null;
 function rememberDMUser(userId) {
   if (!userId || knownDMUsers.has(userId)) return;
   knownDMUsers.add(userId);
-  // debounce writes
   clearTimeout(dmSaveTimer);
   dmSaveTimer = setTimeout(() => {
     fs.writeFile(DM_STORE, JSON.stringify([...knownDMUsers], null, 2), (err) => {
@@ -226,15 +412,15 @@ function rememberDMUser(userId) {
   }, 500);
 }
 
-// re-open DM channels with all known users so they appear in the list on boot
 async function restoreDMChannels() {
+  if (!discordClient) return;
   let restored = 0;
   for (const userId of knownDMUsers) {
     try {
-      const user = await client.users.fetch(userId);
+      const user = await discordClient.users.fetch(userId);
       await user.createDM();
       restored++;
-    } catch { /* user deleted / unreachable — keep going */ }
+    } catch { /* user deleted / unreachable */ }
   }
   if (restored) {
     console.log(`💬 Restored ${restored} DM conversation(s)`);
@@ -243,21 +429,24 @@ async function restoreDMChannels() {
 }
 
 function getDMChannels() {
-  return [...client.channels.cache.values()]
+  if (!discordClient) return [];
+  return [...discordClient.channels.cache.values()]
     .filter((ch) => ch.type === ChannelType.DM && ch.lastMessageId)
     .map(serializeChannel)
     .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
 }
 
 function getGuilds() {
-  return [...client.guilds.cache.values()]
+  if (!discordClient) return [];
+  return [...discordClient.guilds.cache.values()]
     .filter((g) => allowedGuild(g.id))
     .map(serializeGuild);
 }
 
 const TEXT_TYPES = new Set([ChannelType.GuildText, ChannelType.GuildAnnouncement]);
 function getChannels(guildId) {
-  const guild = client.guilds.cache.get(guildId);
+  if (!discordClient) return [];
+  const guild = discordClient.guilds.cache.get(guildId);
   if (!guild || !allowedGuild(guildId)) return [];
 
   const me = guild.members.me;
@@ -266,9 +455,7 @@ function getChannels(guildId) {
   for (const ch of guild.channels.cache.values()) {
     const isCategory = ch.type === ChannelType.GuildCategory;
     if (!isCategory && !TEXT_TYPES.has(ch.type)) continue;
-    // only expose channels the bot itself can read
     if (!isCategory && me && !ch.permissionsFor(me)?.has('ViewChannel')) continue;
-    // hide private channels (not visible to @everyone)
     if (!isCategory && !ch.permissionsFor(everyone)?.has('ViewChannel')) continue;
     channels.push(serializeChannel(ch));
   }
@@ -276,12 +463,11 @@ function getChannels(guildId) {
   return channels;
 }
 
-// members grouped like Discord: hoisted roles first, then Online, then Offline
 async function getMembers(guildId) {
-  const guild = client.guilds.cache.get(guildId);
+  if (!discordClient) return { groups: [] };
+  const guild = discordClient.guilds.cache.get(guildId);
   if (!guild || !allowedGuild(guildId)) return { groups: [] };
 
-  // ensure member cache is populated (needs GuildMembers intent)
   try {
     if (guild.members.cache.size < guild.memberCount) {
       await guild.members.fetch({ withPresences: true });
@@ -299,7 +485,6 @@ async function getMembers(guildId) {
     roleColor: m.displayHexColor !== '#000000' ? m.displayHexColor : null,
   });
 
-  // hoisted roles ("display separately"), highest first
   const hoistedRoles = [...guild.roles.cache.values()]
     .filter((r) => r.hoist && r.id !== guild.id)
     .sort((a, b) => b.position - a.position);
@@ -312,7 +497,7 @@ async function getMembers(guildId) {
     for (const m of role.members.values()) {
       if (grouped.has(m.id)) continue;
       const status = m.presence?.status || 'offline';
-      if (status === 'offline' || status === 'invisible') continue; // offline users fall to Offline group
+      if (status === 'offline' || status === 'invisible') continue;
       grouped.add(m.id);
       members.push(serializeMember(m));
     }
@@ -334,72 +519,10 @@ async function getMembers(guildId) {
   offline.sort((a, b) => a.displayName.localeCompare(b.displayName));
 
   if (online.length) groups.push({ name: 'Online', color: null, members: online });
-  // cap offline list so huge servers don't flood the UI
   if (offline.length) groups.push({ name: 'Offline', color: null, members: offline.slice(0, 100) });
 
   return { groups };
 }
-
-// ---------- Discord events -> broadcast ----------
-client.once('clientReady', () => {
-  botReady = true;
-  console.log(`✅ Bot logged in as ${client.user.tag}`);
-  console.log(`   Serving ${getGuilds().length} server(s)`);
-  io.emit('bot:ready', { tag: client.user.tag, guilds: getGuilds(), dms: getDMChannels() });
-  restoreDMChannels();
-});
-
-client.on('messageCreate', async (msg) => {
-  if (msg.partial) { try { msg = await msg.fetch(); } catch { return; } }
-  if (!isViewableChannel(msg.channel)) return;
-  io.to(`channel:${msg.channelId}`).emit('message:new', serializeMessage(msg));
-  io.emit('channel:activity', { guildId: msg.guildId, channelId: msg.channelId });
-  // new/updated DM conversation -> refresh the DM list & remember the user
-  if (!msg.guildId) {
-    const partnerId = msg.author.id === client.user.id ? msg.channel.recipientId : msg.author.id;
-    rememberDMUser(partnerId);
-    io.emit('dms:refresh', getDMChannels());
-  }
-});
-
-client.on('messageUpdate', async (_old, msg) => {
-  try {
-    if (msg.partial) msg = await msg.fetch();
-    if (!isViewableChannel(msg.channel)) return;
-    io.to(`channel:${msg.channelId}`).emit('message:update', serializeMessage(msg));
-  } catch { /* deleted before fetch */ }
-});
-
-client.on('messageDelete', (msg) => {
-  if (!isViewableChannel(msg.channel)) return;
-  io.to(`channel:${msg.channelId}`).emit('message:delete', { id: msg.id, channelId: msg.channelId });
-});
-
-client.on('typingStart', (typing) => {
-  if (!isViewableChannel(typing.channel)) return;
-  io.to(`channel:${typing.channel.id}`).emit('typing', {
-    channelId: typing.channel.id,
-    user: typing.member?.displayName || typing.user.username,
-  });
-});
-
-client.on('channelCreate', (ch) => {
-  if (!ch.guildId || !allowedGuild(ch.guildId)) return;
-  io.emit('channels:refresh', { guildId: ch.guildId, channels: getChannels(ch.guildId) });
-});
-
-client.on('channelDelete', (ch) => {
-  if (!ch.guildId || !allowedGuild(ch.guildId)) return;
-  io.emit('channels:refresh', { guildId: ch.guildId, channels: getChannels(ch.guildId) });
-});
-
-client.on('channelUpdate', (_old, ch) => {
-  if (!ch.guildId || !allowedGuild(ch.guildId)) return;
-  io.emit('channels:refresh', { guildId: ch.guildId, channels: getChannels(ch.guildId) });
-});
-
-client.on('guildCreate', () => io.emit('guilds:refresh', getGuilds()));
-client.on('guildDelete', () => io.emit('guilds:refresh', getGuilds()));
 
 // presence / member changes -> refresh member list (debounced per guild)
 const memberRefreshTimers = new Map();
@@ -411,21 +534,15 @@ function scheduleMemberRefresh(guildId) {
   }, 2000));
 }
 
-client.on('presenceUpdate', (_old, presence) => {
-  if (presence.guild) scheduleMemberRefresh(presence.guild.id);
-});
-client.on('guildMemberAdd', (m) => scheduleMemberRefresh(m.guild.id));
-client.on('guildMemberRemove', (m) => scheduleMemberRefresh(m.guild.id));
-client.on('guildMemberUpdate', (_old, m) => scheduleMemberRefresh(m.guild.id));
-
 // ---------- Socket.IO handlers ----------
 io.on('connection', (socket) => {
-  if (botReady) {
-    socket.emit('bot:ready', { tag: client.user.tag, guilds: getGuilds(), dms: getDMChannels() });
+  if (botReady && discordClient) {
+    socket.emit('bot:ready', { tag: discordClient.user.tag, guilds: getGuilds(), dms: getDMChannels() });
+  } else {
+    socket.emit('bot:connecting');
   }
 
   socket.on('guild:select', async (guildId, cb) => {
-    // move this socket to the selected guild's member-updates room
     for (const room of socket.rooms) {
       if (room.startsWith('members:')) socket.leave(room);
     }
@@ -437,13 +554,13 @@ io.on('connection', (socket) => {
   socket.on('channel:join', async ({ channelId, prevChannelId }, cb) => {
     try {
       if (prevChannelId) socket.leave(`channel:${prevChannelId}`);
+      if (!discordClient) return cb?.({ error: 'Bot not connected' });
 
-      const channel = client.channels.cache.get(channelId);
+      const channel = discordClient.channels.cache.get(channelId);
       if (!isViewableChannel(channel)) return cb?.({ error: 'Channel not found' });
 
       socket.join(`channel:${channelId}`);
 
-      // fetch last 50 messages for history
       const fetched = await channel.messages.fetch({ limit: 50 });
       const history = [...fetched.values()]
         .sort((a, b) => a.createdTimestamp - b.createdTimestamp)
@@ -458,7 +575,8 @@ io.on('connection', (socket) => {
 
   socket.on('channel:history', async ({ channelId, beforeId }, cb) => {
     try {
-      const channel = client.channels.cache.get(channelId);
+      if (!discordClient) return cb?.({ error: 'Bot not connected' });
+      const channel = discordClient.channels.cache.get(channelId);
       if (!isViewableChannel(channel)) return cb?.({ error: 'Channel not found' });
 
       const fetched = await channel.messages.fetch({ limit: 50, before: beforeId });
@@ -473,20 +591,19 @@ io.on('connection', (socket) => {
     }
   });
 
-  // helper: resolve a channel the viewer is allowed to touch
   function resolveChannel(channelId) {
-    const channel = client.channels.cache.get(channelId);
+    if (!discordClient) return null;
+    const channel = discordClient.channels.cache.get(channelId);
     if (!isViewableChannel(channel)) return null;
     return channel;
   }
 
-  // list of the bot's DM conversations
   socket.on('dms:list', (cb) => cb?.(getDMChannels()));
 
-  // open (or create) a DM with a user by ID -> returns the DM channel
   socket.on('dm:open', async ({ userId }, cb) => {
     try {
-      const user = await client.users.fetch(String(userId).trim());
+      if (!discordClient) return cb?.({ error: 'Bot not connected' });
+      const user = await discordClient.users.fetch(String(userId).trim());
       const dm = await user.createDM();
       rememberDMUser(user.id);
       cb?.({ channel: serializeChannel(dm) });
@@ -497,7 +614,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // send a message as the bot (optionally as a reply)
   socket.on('message:send', async ({ channelId, content, replyToId }, cb) => {
     try {
       const channel = resolveChannel(channelId);
@@ -505,7 +621,7 @@ io.on('connection', (socket) => {
       content = String(content ?? '').slice(0, 2000).trim();
       if (!content) return cb?.({ error: 'Empty message' });
 
-      const options = { content, allowedMentions: { parse: ['users'] } }; // no @everyone/@here pings
+      const options = { content, allowedMentions: { parse: ['users'] } };
       if (replyToId) options.reply = { messageReference: replyToId, failIfNotExists: false };
 
       await channel.send(options);
@@ -516,7 +632,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // delete any message (needs Manage Messages for others' messages)
   socket.on('message:remove', async ({ channelId, messageId }, cb) => {
     try {
       const channel = resolveChannel(channelId);
@@ -530,7 +645,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // react to a message with an emoji
   socket.on('message:react', async ({ channelId, messageId, emoji }, cb) => {
     try {
       const channel = resolveChannel(channelId);
@@ -544,7 +658,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // show "bot is typing…" in Discord while the viewer types
   socket.on('typing:start', async ({ channelId }) => {
     try {
       const channel = resolveChannel(channelId);
@@ -554,16 +667,23 @@ io.on('connection', (socket) => {
 });
 
 // ---------- Start ----------
-if (!process.env.DISCORD_TOKEN || process.env.DISCORD_TOKEN === 'your_bot_token_here') {
-  console.error('❌ Set DISCORD_TOKEN in .env (copy .env.example to .env)');
-  process.exit(1);
+const tokenStore = bootstrapEnvToken();
+const activeEntry = tokenStore.tokens.find((t) => t.id === tokenStore.activeId);
+
+if (!activeEntry) {
+  console.error('❌ No Discord token configured. Use the token manager in the app to add one.');
+  console.error('   Or set DISCORD_TOKEN in .env and restart.');
+  // Start server anyway so the UI is accessible to add tokens
+  server.listen(PORT, () => {
+    console.log(`🌐 Web UI running at http://localhost:${PORT}`);
+  });
+} else {
+  startBot(activeEntry.token).catch((err) => {
+    console.error('❌ Discord login failed:', err.message);
+    process.exit(1);
+  });
+
+  server.listen(PORT, () => {
+    console.log(`🌐 Web UI running at http://localhost:${PORT}`);
+  });
 }
-
-client.login(process.env.DISCORD_TOKEN).catch((err) => {
-  console.error('❌ Discord login failed:', err.message);
-  process.exit(1);
-});
-
-server.listen(PORT, () => {
-  console.log(`🌐 Web UI running at http://localhost:${PORT}`);
-});

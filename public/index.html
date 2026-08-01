@@ -8,16 +8,28 @@
 </head>
 <body>
   <div id="app">
-    <!-- Server (guild) list -->
+    <!-- Mobile: top guild bar (hidden on desktop, shown on mobile) -->
+    <div id="guild-bar-mobile-wrap">
+      <aside id="guild-bar-mobile" aria-label="Servers"></aside>
+    </div>
+
+    <!-- Mobile overlay backdrop -->
+    <div id="mobile-overlay"></div>
+
+    <!-- Server (guild) list — desktop sidebar -->
     <aside id="guild-bar" aria-label="Servers"></aside>
 
     <!-- Channel list -->
     <aside id="channel-panel">
-      <header id="guild-name">Select a server</header>
+      <header id="guild-name">
+        <button id="mobile-close-channels" title="Close" aria-label="Close channels">✕</button>
+        <span id="guild-name-text">Select a server</span>
+      </header>
       <nav id="channel-list" aria-label="Channels"></nav>
       <footer id="bot-status">
         <span class="dot offline" id="status-dot"></span>
         <span id="status-text">Connecting…</span>
+        <button id="tokens-btn" title="Manage tokens" aria-label="Manage tokens">⚙</button>
         <form method="POST" action="/logout" id="logout-form">
           <button type="submit" title="Log out">⎋</button>
         </form>
@@ -27,6 +39,7 @@
     <!-- Chat area -->
     <main id="chat-area">
       <header id="chat-header">
+        <button id="mobile-menu-btn" title="Open channels" aria-label="Open channels">☰</button>
         <span id="chat-channel-name">Pick a channel to watch live</span>
         <span id="chat-topic"></span>
         <span id="live-badge" class="hidden">● LIVE</span>
@@ -49,6 +62,34 @@
     <aside id="member-panel" aria-label="Members">
       <div id="member-list"></div>
     </aside>
+  </div>
+
+  <!-- Token Manager Modal -->
+  <div id="token-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="token-modal-title">Bot Tokens</h2>
+        <button id="token-modal-close" class="modal-close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">Save multiple bot tokens and switch between them instantly. Tokens are stored on the server and never exposed in full.</p>
+
+        <div id="token-list"></div>
+
+        <div class="token-add-section">
+          <h3>Add Token</h3>
+          <div class="token-form">
+            <input id="token-name-input" type="text" placeholder="Name (e.g. My Bot)" maxlength="64" autocomplete="off" />
+            <div class="token-input-wrap">
+              <input id="token-value-input" type="password" placeholder="Bot token" maxlength="200" autocomplete="off" />
+              <button id="token-visibility-btn" type="button" class="token-eye" title="Show/hide token">👁</button>
+            </div>
+            <button id="token-add-btn" class="btn-primary">Add Token</button>
+          </div>
+          <div id="token-add-error" class="token-error hidden"></div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script src="/socket.io/socket.io.js"></script>

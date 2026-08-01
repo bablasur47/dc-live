@@ -14,7 +14,9 @@ const typingUsers = new Map(); // name -> timeout id
 // ---------- DOM ----------
 const $ = (id) => document.getElementById(id);
 const guildBar = $('guild-bar');
-const guildName = $('guild-name');
+const guildBarMobile = $('guild-bar-mobile');
+const guildName = $('guild-name-text');
+const channelPanel = $('channel-panel');
 const channelList = $('channel-list');
 const messagesEl = $('messages');
 const chatChannelName = $('chat-channel-name');
@@ -30,8 +32,27 @@ const composerSend = $('composer-send');
 const replyBar = $('reply-bar');
 const replyAuthor = $('reply-author');
 const replyCancel = $('reply-cancel');
+const mobileMenuBtn = $('mobile-menu-btn');
+const mobileCloseChannels = $('mobile-close-channels');
+const mobileOverlay = $('mobile-overlay');
+const tokensBtn = $('tokens-btn');
 
 let replyTo = null; // { id, author }
+
+// ---------- Mobile drawer ----------
+function openChannelDrawer() {
+  channelPanel.classList.add('drawer-open');
+  mobileOverlay.classList.add('show');
+}
+
+function closeChannelDrawer() {
+  channelPanel.classList.remove('drawer-open');
+  mobileOverlay.classList.remove('show');
+}
+
+mobileMenuBtn.addEventListener('click', openChannelDrawer);
+mobileCloseChannels.addEventListener('click', closeChannelDrawer);
+mobileOverlay.addEventListener('click', closeChannelDrawer);
 
 // ---------- Helpers ----------
 function esc(s) {
@@ -42,22 +63,18 @@ function esc(s) {
 
 function formatContent(content) {
   let html = esc(content);
-  // basic mention/emoji-code styling
   html = html.replace(/&lt;@!?\d+&gt;/g, '<span class="mention">@user</span>');
   html = html.replace(/&lt;#\d+&gt;/g, '<span class="mention">#channel</span>');
   html = html.replace(/&lt;@&amp;\d+&gt;/g, '<span class="mention">@role</span>');
-  // custom emojis <:name:id> and animated <a:name:id> -> CDN image
   html = html.replace(/&lt;(a?):(\w+):(\d+)&gt;/g, (_, anim, name, id) =>
     `<img class="emoji" src="https://cdn.discordapp.com/emojis/${id}.${anim ? 'gif' : 'png'}?size=48" alt=":${name}:" title=":${name}:" loading="lazy" />`
   );
-  // **bold** *italic* `code`
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
   html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
   return html;
 }
 
-// message is only custom emojis / unicode emojis / whitespace (max 6) -> jumbo size
 function isEmojiOnly(content) {
   if (!content) return false;
   const stripped = content.replace(/<a?:\w+:\d+>/g, '').replace(/\p{Extended_Pictographic}|\p{Emoji_Presentation}|‍|️/gu, '');
@@ -77,21 +94,20 @@ function isNearBottom() {
   return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
 }
 
-// ---------- Render: guilds ----------
-function renderGuilds() {
-  guildBar.innerHTML = '';
+// ---------- Render: guilds (shared helper) ----------
+function buildGuildBarContent(container) {
+  container.innerHTML = '';
 
-  // DMs button first, like Discord's home button
   const dmBtn = document.createElement('button');
   dmBtn.className = 'guild-icon dm-home' + (currentGuildId === 'DMS' ? ' active' : '');
   dmBtn.title = 'Direct Messages';
   dmBtn.textContent = '💬';
-  dmBtn.onclick = () => selectDMs();
-  guildBar.appendChild(dmBtn);
+  dmBtn.onclick = () => { selectDMs(); closeChannelDrawer(); };
+  container.appendChild(dmBtn);
 
   const sep = document.createElement('div');
   sep.className = 'guild-sep';
-  guildBar.appendChild(sep);
+  container.appendChild(sep);
 
   for (const g of guilds) {
     const btn = document.createElement('button');
@@ -102,15 +118,20 @@ function renderGuilds() {
     } else {
       btn.textContent = g.name.split(/\s+/).map((w) => w[0]).join('').slice(0, 3).toUpperCase();
     }
-    btn.onclick = () => selectGuild(g.id);
-    guildBar.appendChild(btn);
+    btn.onclick = () => { selectGuild(g.id); closeChannelDrawer(); };
+    container.appendChild(btn);
   }
+}
+
+function renderGuilds() {
+  buildGuildBarContent(guildBar);
+  buildGuildBarContent(guildBarMobile);
 }
 
 // ---------- Render: channels ----------
 function renderChannels(channels) {
   channelList.innerHTML = '';
-  const categories = channels.filter((c) => c.type === 4); // GuildCategory
+  const categories = channels.filter((c) => c.type === 4);
   const textChannels = channels.filter((c) => c.type !== 4);
 
   const renderChannelBtn = (ch) => {
@@ -118,11 +139,10 @@ function renderChannels(channels) {
     btn.className = 'channel' + (ch.id === currentChannelId ? ' active' : '');
     btn.dataset.id = ch.id;
     btn.innerHTML = `<span class="hash">#</span> ${esc(ch.name)}`;
-    btn.onclick = () => selectChannel(ch);
+    btn.onclick = () => { selectChannel(ch); closeChannelDrawer(); };
     channelList.appendChild(btn);
   };
 
-  // uncategorized first
   textChannels.filter((c) => !c.parentId).forEach(renderChannelBtn);
 
   for (const cat of categories) {
@@ -168,7 +188,7 @@ function renderDMs() {
         ? `<img class="dm-avatar" src="${esc(dm.avatar)}" alt="" loading="lazy" />`
         : '<span class="hash">@</span>'
     } ${esc(dm.name)}`;
-    btn.onclick = () => selectChannel(dm);
+    btn.onclick = () => { selectChannel(dm); closeChannelDrawer(); };
     channelList.appendChild(btn);
   }
 }
@@ -286,7 +306,6 @@ function messageNode(m) {
       </div>`;
   }
 
-  // wire hover actions
   div.querySelector('[data-act="reply"]').onclick = () => startReply(m);
   div.querySelector('[data-act="react"]').onclick = () => reactToMessage(m);
   div.querySelector('[data-act="delete"]').onclick = () => deleteMessage(m);
@@ -383,7 +402,7 @@ function selectChannel(ch) {
   });
 }
 
-// ---------- Infinite scroll: load older messages at top ----------
+// ---------- Infinite scroll ----------
 function loadOlderMessages() {
   if (!hasMoreHistory || loadingHistory || !currentChannelId || !oldestMessageId) return;
   loadingHistory = true;
@@ -397,16 +416,14 @@ function loadOlderMessages() {
   socket.emit('channel:history', { channelId, beforeId: oldestMessageId }, (res) => {
     loader.remove();
     loadingHistory = false;
-    if (channelId !== currentChannelId) return; // user switched channels meanwhile
+    if (channelId !== currentChannelId) return;
     if (res.error || !res.messages?.length) { hasMoreHistory = false; return; }
 
     hasMoreHistory = !!res.hasMore;
     oldestMessageId = res.messages[0].id;
 
-    // preserve scroll position while prepending
     const prevHeight = messagesEl.scrollHeight;
     const frag = document.createDocumentFragment();
-    // build in isolation so compact-grouping state doesn't leak into newest messages
     const savedAuthor = lastAuthorId, savedTs = lastMsgTs;
     lastAuthorId = null; lastMsgTs = 0;
     res.messages.forEach((m) => frag.appendChild(messageNode(m)));
@@ -454,7 +471,6 @@ function deleteMessage(m) {
   if (!confirm(`Delete this message from ${m.author.displayName}?`)) return;
   socket.emit('message:remove', { channelId: currentChannelId, messageId: m.id }, (res) => {
     if (res?.error) alert(res.error);
-    // on success the messageDelete event removes it from the UI
   });
 }
 
@@ -469,7 +485,6 @@ function sendMessage() {
     composerInput.style.height = 'auto';
     cancelReply();
     composerInput.focus();
-    // the new message arrives via the live message:new event
   });
 }
 
@@ -485,13 +500,11 @@ composerInput.addEventListener('keydown', (e) => {
   }
 });
 
-// auto-grow textarea
 composerInput.addEventListener('input', () => {
   composerInput.style.height = 'auto';
   composerInput.style.height = Math.min(composerInput.scrollHeight, 160) + 'px';
 });
 
-// forward "bot is typing" to Discord (throttled)
 let lastTypingSent = 0;
 composerInput.addEventListener('input', () => {
   const now = performance.now();
@@ -499,6 +512,143 @@ composerInput.addEventListener('input', () => {
     lastTypingSent = now;
     socket.emit('typing:start', { channelId: currentChannelId });
   }
+});
+
+// ---------- Token Manager ----------
+const tokenModal = $('token-modal');
+const tokenList = $('token-list');
+const tokenNameInput = $('token-name-input');
+const tokenValueInput = $('token-value-input');
+const tokenVisibilityBtn = $('token-visibility-btn');
+const tokenAddBtn = $('token-add-btn');
+const tokenAddError = $('token-add-error');
+
+tokensBtn.addEventListener('click', () => {
+  tokenModal.classList.remove('hidden');
+  loadTokens();
+});
+
+$('token-modal-close').addEventListener('click', () => {
+  tokenModal.classList.add('hidden');
+});
+
+// Close modal on backdrop click
+tokenModal.addEventListener('click', (e) => {
+  if (e.target === tokenModal) tokenModal.classList.add('hidden');
+});
+
+// Toggle token visibility
+tokenVisibilityBtn.addEventListener('click', () => {
+  const isPassword = tokenValueInput.type === 'password';
+  tokenValueInput.type = isPassword ? 'text' : 'password';
+  tokenVisibilityBtn.textContent = isPassword ? '🙈' : '👁';
+});
+
+function showTokenError(msg) {
+  tokenAddError.textContent = msg;
+  tokenAddError.classList.remove('hidden');
+}
+
+function hideTokenError() {
+  tokenAddError.classList.add('hidden');
+}
+
+async function loadTokens() {
+  tokenList.innerHTML = '<div class="token-empty">Loading…</div>';
+  try {
+    const res = await fetch('/api/tokens');
+    const data = await res.json();
+    renderTokenList(data.tokens || []);
+  } catch {
+    tokenList.innerHTML = '<div class="token-empty">Failed to load tokens</div>';
+  }
+}
+
+function renderTokenList(tokens) {
+  if (!tokens.length) {
+    tokenList.innerHTML = '<div class="token-empty">No tokens saved yet. Add one below.</div>';
+    return;
+  }
+
+  tokenList.innerHTML = '';
+  for (const t of tokens) {
+    const row = document.createElement('div');
+    row.className = 'token-row';
+    row.innerHTML = `
+      <div class="token-row-info">
+        <div class="token-row-name">${esc(t.name)}</div>
+        <div class="token-row-masked">${esc(t.maskedToken)}</div>
+      </div>
+      ${t.active ? '<span class="token-active-badge">Active</span>' : ''}
+      ${!t.active ? `<button class="token-switch-btn" data-id="${esc(t.id)}">Switch</button>` : ''}
+      <button class="token-delete-btn" data-id="${esc(t.id)}" title="Delete token">🗑</button>
+    `;
+
+    const switchBtn = row.querySelector('.token-switch-btn');
+    if (switchBtn) {
+      switchBtn.addEventListener('click', async () => {
+        switchBtn.disabled = true;
+        switchBtn.textContent = '…';
+        try {
+          await fetch(`/api/tokens/${t.id}/activate`, { method: 'POST' });
+          tokenModal.classList.add('hidden');
+          statusDot.className = 'dot connecting';
+          statusText.textContent = 'Switching bot…';
+        } catch {
+          switchBtn.disabled = false;
+          switchBtn.textContent = 'Switch';
+        }
+      });
+    }
+
+    const deleteBtn = row.querySelector('.token-delete-btn');
+    deleteBtn.addEventListener('click', async () => {
+      if (!confirm(`Delete token "${t.name}"?`)) return;
+      await fetch(`/api/tokens/${t.id}`, { method: 'DELETE' });
+      loadTokens();
+    });
+
+    tokenList.appendChild(row);
+  }
+}
+
+tokenAddBtn.addEventListener('click', async () => {
+  hideTokenError();
+  const name = tokenNameInput.value.trim();
+  const token = tokenValueInput.value.trim();
+  if (!name) return showTokenError('Please enter a name for this token.');
+  if (!token) return showTokenError('Please paste the bot token.');
+
+  tokenAddBtn.disabled = true;
+  tokenAddBtn.textContent = 'Adding…';
+
+  try {
+    const res = await fetch('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, token }),
+    });
+    const data = await res.json();
+    if (data.error) {
+      showTokenError(data.error);
+    } else {
+      tokenNameInput.value = '';
+      tokenValueInput.value = '';
+      tokenValueInput.type = 'password';
+      tokenVisibilityBtn.textContent = '👁';
+      renderTokenList(data.tokens || []);
+    }
+  } catch {
+    showTokenError('Failed to save token. Please try again.');
+  }
+
+  tokenAddBtn.disabled = false;
+  tokenAddBtn.textContent = 'Add Token';
+});
+
+// Allow Enter in name input to jump to token input
+tokenNameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') tokenValueInput.focus();
 });
 
 // ---------- Socket events ----------
@@ -517,7 +667,21 @@ socket.on('disconnect', () => {
   liveBadge.classList.add('hidden');
 });
 
+socket.on('bot:connecting', () => {
+  statusDot.className = 'dot connecting';
+  statusText.textContent = 'Bot connecting…';
+  botReady = false;
+});
+
+socket.on('bot:error', ({ message }) => {
+  statusDot.className = 'dot offline';
+  statusText.textContent = `Bot error: ${message}`;
+});
+
+let botReady = false;
 socket.on('bot:ready', ({ tag, guilds: g, dms: d }) => {
+  botReady = true;
+  statusDot.className = 'dot online';
   statusText.textContent = `Bot: ${tag}`;
   guilds = g;
   if (d) dms = d;
@@ -575,10 +739,8 @@ socket.on('dms:refresh', (list) => {
   if (currentGuildId === 'DMS') renderDMs();
 });
 
-// unread ping on other channels
 socket.on('channel:activity', ({ guildId, channelId }) => {
   if (channelId === currentChannelId) return;
-  // DM activity (guildId null) pings when viewing the DM list; guild activity when viewing that guild
   if (guildId ? guildId !== currentGuildId : currentGuildId !== 'DMS') return;
   const btn = channelList.querySelector(`.channel[data-id="${channelId}"]`);
   if (btn && !btn.querySelector('.ping')) {
