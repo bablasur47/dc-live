@@ -148,12 +148,13 @@ app.get('/api/tokens', (req, res) => {
   });
 });
 
-app.post('/api/tokens', (req, res) => {
+app.post('/api/tokens', async (req, res) => {
   const { name, token } = req.body;
   if (!name?.trim() || !token?.trim()) {
     return res.status(400).json({ error: 'Name and token are required' });
   }
   const store = loadTokensStore();
+  const wasEmpty = !store.activeId;
   const id = crypto.randomUUID();
   store.tokens.push({ id, name: name.trim(), token: token.trim(), createdAt: Date.now() });
   if (!store.activeId) store.activeId = id;
@@ -166,18 +167,51 @@ app.post('/api/tokens', (req, res) => {
       active: t.id === store.activeId,
     })),
   });
+  // If this is the first token, start the bot automatically
+  if (wasEmpty) {
+    try {
+      await startBot(token.trim());
+    } catch (err) {
+      console.error('Auto-start after first token failed:', err.message);
+      emitBotError(`Login failed: ${err.message}. Check the token and try again via ⚙.`);
+    }
+  }
 });
 
-app.delete('/api/tokens/:id', (req, res) => {
+app.delete('/api/tokens/:id', async (req, res) => {
   const store = loadTokensStore();
   const idx = store.tokens.findIndex((t) => t.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: 'Token not found' });
+
+  const deletingActive = store.activeId === req.params.id;
   store.tokens.splice(idx, 1);
-  if (store.activeId === req.params.id) {
+
+  if (deletingActive) {
     store.activeId = store.tokens[0]?.id || null;
   }
   saveTokensStore(store);
   res.json({ ok: true });
+
+  // If we removed the active token, reconnect to the new active one (or stop the bot)
+  if (deletingActive) {
+    const nextEntry = store.tokens.find((t) => t.id === store.activeId);
+    if (nextEntry) {
+      try {
+        await startBot(nextEntry.token);
+      } catch (err) {
+        console.error('Reconnect after active token deletion failed:', err.message);
+        emitBotError(err.message);
+      }
+    } else {
+      // No tokens left — tear down the bot
+      if (discordClient) {
+        botReady = false;
+        try { discordClient.removeAllListeners(); discordClient.destroy(); } catch {}
+        discordClient = null;
+      }
+      emitBotError('No tokens configured. Add one via ⚙ to reconnect.');
+    }
+  }
 });
 
 app.post('/api/tokens/:id/activate', async (req, res) => {
@@ -192,17 +226,24 @@ app.post('/api/tokens/:id/activate', async (req, res) => {
     await startBot(entry.token);
   } catch (err) {
     console.error('Token switch failed:', err.message);
-    io.emit('bot:error', { message: err.message });
+    emitBotError(err.message);
   }
 });
 
 // ---------- Discord bot (hot-swappable) ----------
 let discordClient = null;
 let botReady = false;
+let botError = null; // last error message for late-joining sockets
+
+function emitBotError(message) {
+  botError = message;
+  io.emit('bot:error', { message });
+}
 
 function attachBotEvents(client) {
   client.once('clientReady', () => {
     botReady = true;
+    botError = null; // clear any prior error
     console.log(`✅ Bot logged in as ${client.user.tag}`);
     console.log(`   Serving ${getGuilds().length} server(s)`);
     io.emit('bot:ready', { tag: client.user.tag, guilds: getGuilds(), dms: getDMChannels() });
@@ -538,6 +579,8 @@ function scheduleMemberRefresh(guildId) {
 io.on('connection', (socket) => {
   if (botReady && discordClient) {
     socket.emit('bot:ready', { tag: discordClient.user.tag, guilds: getGuilds(), dms: getDMChannels() });
+  } else if (botError) {
+    socket.emit('bot:error', { message: botError });
   } else {
     socket.emit('bot:connecting');
   }
@@ -678,12 +721,12 @@ if (!activeEntry) {
     console.log(`🌐 Web UI running at http://localhost:${PORT}`);
   });
 } else {
-  startBot(activeEntry.token).catch((err) => {
-    console.error('❌ Discord login failed:', err.message);
-    process.exit(1);
-  });
-
+  // Start server first so the UI is reachable even if the bot login fails
   server.listen(PORT, () => {
     console.log(`🌐 Web UI running at http://localhost:${PORT}`);
+    startBot(activeEntry.token).catch((err) => {
+      console.error('❌ Discord login failed:', err.message);
+      emitBotError(`Login failed: ${err.message}. Update or replace the token via ⚙.`);
+    });
   });
 }

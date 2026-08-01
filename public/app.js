@@ -590,13 +590,18 @@ function renderTokenList(tokens) {
         switchBtn.disabled = true;
         switchBtn.textContent = '…';
         try {
-          await fetch(`/api/tokens/${t.id}/activate`, { method: 'POST' });
+          const res = await fetch(`/api/tokens/${t.id}/activate`, { method: 'POST' });
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            throw new Error(data.error || `HTTP ${res.status}`);
+          }
           tokenModal.classList.add('hidden');
           statusDot.className = 'dot connecting';
           statusText.textContent = 'Switching bot…';
-        } catch {
+        } catch (err) {
           switchBtn.disabled = false;
           switchBtn.textContent = 'Switch';
+          alert(`Failed to switch token: ${err.message}`);
         }
       });
     }
@@ -604,8 +609,16 @@ function renderTokenList(tokens) {
     const deleteBtn = row.querySelector('.token-delete-btn');
     deleteBtn.addEventListener('click', async () => {
       if (!confirm(`Delete token "${t.name}"?`)) return;
-      await fetch(`/api/tokens/${t.id}`, { method: 'DELETE' });
-      loadTokens();
+      try {
+        const res = await fetch(`/api/tokens/${t.id}`, { method: 'DELETE' });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        loadTokens();
+      } catch (err) {
+        alert(`Failed to delete token: ${err.message}`);
+      }
     });
 
     tokenList.appendChild(row);
